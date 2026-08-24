@@ -787,6 +787,8 @@ After each **successful** WebSocket chat turn, Mistria AI may run engagement sco
 
 The score reflects user engagement, interest, conversational flow, and intimacy/intensity based on recent messages. In production, use `vllm` or `ollama`. Use `mock` only when you want to exercise the webhook pipeline without a real model.
 
+Both backends then pass through stage gating and per-turn smoothing, so early chats stay low and the score ramps as the conversation deepens. See [Relationship stages](#relationship-stages).
+
 ---
 
 ## Engagement Scoring Webhook (Outbound)
@@ -804,19 +806,48 @@ Set these environment variables on the Mistria AI server:
 |---|---|---|
 | `EXTERNAL_BACKEND_WEBHOOK_URL` | `http://45.248.33.161:5026/api/v1/webhook` | Full URL to POST engagement updates to. Feature is disabled when empty. |
 | `ENGAGEMENT_HISTORY_LIMIT` | `10` | Number of most recent messages used as scoring context |
+| `ENGAGEMENT_PROGRESSION_ENABLED` | `True` | Gate scores by relationship stage and smooth them per turn. Set `False` to emit the raw model score. |
+| `ENGAGEMENT_MAX_RISE_PER_TURN` | `6` | Maximum points the score may climb in one scored turn |
+| `ENGAGEMENT_MAX_DROP_PER_TURN` | `10` | Maximum points the score may fall in one scored turn |
 
 Example:
 
 ```bash
 EXTERNAL_BACKEND_WEBHOOK_URL=http://45.248.33.161:5026/api/v1/webhook
 ENGAGEMENT_HISTORY_LIMIT=10
+ENGAGEMENT_PROGRESSION_ENABLED=True
+ENGAGEMENT_MAX_RISE_PER_TURN=6
+ENGAGEMENT_MAX_DROP_PER_TURN=10
 ```
+
+### Relationship stages
+
+The score is not a free 1–100 judgement. Each stage owns a band, and a stage only
+becomes reachable once the conversation has enough **user messages** behind it. This
+stops a fresh chat from being scored as though a bond already exists.
+
+| Stage | Score band | Unlocks at user messages |
+|---|---|---|
+| Just Met | 1–20 | 0 |
+| Curious About You | 21–35 | 4 |
+| Drawn To You | 36–55 | 9 |
+| Attached | 56–72 | 16 |
+| Possessive | 73–87 | 26 |
+| Devoted | 88–100 | 40 |
+
+Shaping rules:
+
+- The model is told which stage the conversation has earned and must score within it.
+- The raw score is then hard-capped at that stage's maximum.
+- Movement from the last delivered score is limited to `ENGAGEMENT_MAX_RISE_PER_TURN` up
+  and `ENGAGEMENT_MAX_DROP_PER_TURN` down, so the number climbs and cools gradually.
+- Scores may fall to any value in range; only upward movement is stage-gated.
 
 ### When the webhook fires
 
 1. A WebSocket chat turn completes successfully (assistant response saved).
 2. Mistria AI fetches the last `ENGAGEMENT_HISTORY_LIMIT` messages for that conversation.
-3. A score (1–100) is calculated.
+3. A score (1–100) is calculated, then capped by the conversation's relationship stage and smoothed against the last delivered score.
 4. The score is compared to the last **successfully delivered** score for that conversation (held in memory).
 5. If the score **changed** (even by 1 point), a webhook POST is sent.
 6. If the score is unchanged, no webhook is sent.
